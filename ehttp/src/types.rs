@@ -224,6 +224,12 @@ pub struct Request {
 
     /// Cancel the request if it doesn't complete fast enough.
     pub timeout: Option<Duration>,
+
+    /// Optional retry configuration.
+    ///
+    /// When set, failed requests will be retried according to this configuration.
+    /// Use [`Request::with_retry`] to enable retries.
+    pub retry: Option<RetryConfig>,
 }
 
 impl Request {
@@ -239,6 +245,7 @@ impl Request {
             headers: Headers::new(&[("Accept", "*/*")]),
             mode: Mode::default(),
             timeout: Some(Self::DEFAULT_TIMEOUT),
+            retry: None,
         }
     }
 
@@ -252,6 +259,7 @@ impl Request {
             headers: Headers::new(&[("Accept", "*/*")]),
             mode: Mode::default(),
             timeout: Some(Self::DEFAULT_TIMEOUT),
+            retry: None,
         }
     }
 
@@ -268,6 +276,7 @@ impl Request {
             ]),
             mode: Mode::default(),
             timeout: Some(Self::DEFAULT_TIMEOUT),
+            retry: None,
         }
     }
 
@@ -304,6 +313,7 @@ impl Request {
             headers: Headers::new(&[("Accept", "*/*"), ("Content-Type", content_type.as_str())]),
             mode: Mode::default(),
             timeout: Some(Self::DEFAULT_TIMEOUT),
+            retry: None,
         }
     }
 
@@ -321,11 +331,35 @@ impl Request {
             headers: Headers::new(&[("Accept", "*/*"), ("Content-Type", "application/json")]),
             mode: Mode::default(),
             timeout: Some(Self::DEFAULT_TIMEOUT),
+            retry: None,
         })
     }
 
+    /// Set the request timeout.
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Enable retry with the given configuration.
+    ///
+    /// # Example
+    /// ```
+    /// use ehttp::{Request, RetryConfig};
+    ///
+    /// // Use default retry settings (3 retries, exponential backoff)
+    /// let request = Request::get("https://example.com")
+    ///     .with_retry(RetryConfig::default());
+    ///
+    /// // Custom retry configuration
+    /// let request = Request::get("https://example.com")
+    ///     .with_retry(RetryConfig::new(5)
+    ///         .with_initial_delay_ms(500)
+    ///         .with_max_delay_ms(10_000)
+    ///         .with_retry_on_status(vec![429, 503]));
+    /// ```
+    pub fn with_retry(mut self, config: RetryConfig) -> Self {
+        self.retry = Some(config);
         self
     }
 }
@@ -438,3 +472,131 @@ pub type Error = String;
 
 /// A type-alias for `Result<T, ehttp::Error>`.
 pub type Result<T> = std::result::Result<T, Error>;
+
+// ----------------------------------------------------------------------------
+
+/// Configuration for retry behavior with exponential backoff.
+///
+/// When a request fails due to a network error or receives a retryable HTTP status code,
+/// it will be retried according to this configuration.
+///
+/// # Streaming Behavior
+///
+/// For streaming requests ([`streaming::fetch`](crate::streaming::fetch)), retries only occur
+/// on initial connection failures or retryable status codes. Once streaming starts successfully,
+/// chunk read errors will **not** trigger retries - the error will be passed to the callback.
+///
+/// # Example
+/// ```
+/// use ehttp::{Request, RetryConfig};
+///
+/// let request = Request::get("https://example.com")
+///     .with_retry(RetryConfig::default());
+/// ```
+#[derive(Debug, Clone)]
+pub struct RetryConfig {
+    /// Maximum number of retry attempts (0 = no retries, 1 = one retry, etc.)
+    pub max_retries: u32,
+
+    /// Initial delay before first retry (in milliseconds).
+    /// Subsequent retries use exponential backoff: `delay = initial_delay_ms * 2^attempt`
+    pub initial_delay_ms: u64,
+
+    /// Maximum delay cap (in milliseconds).
+    /// The delay will never exceed this value regardless of the number of retries.
+    pub max_delay_ms: u64,
+
+    /// HTTP status codes that should trigger a retry.
+    /// Common retryable codes: 429 (Too Many Requests), 500, 502, 503, 504.
+    pub retry_on_status: Vec<u16>,
+
+    /// Whether to retry on network errors (connection failures, timeouts, DNS errors, etc.)
+    pub retry_on_network_error: bool,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            initial_delay_ms: 1000,
+            max_delay_ms: 30_000,
+            retry_on_status: vec![429, 500, 502, 503, 504],
+            retry_on_network_error: true,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// Create a new retry configuration with the given maximum number of retries.
+    #[inline]
+    pub fn new(max_retries: u32) -> Self {
+        Self {
+            max_retries,
+            ..Default::default()
+        }
+    }
+
+    /// Set the initial delay before the first retry.
+    #[inline]
+    pub fn with_initial_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.initial_delay_ms = delay_ms;
+        self
+    }
+
+    /// Set the maximum delay cap.
+    #[inline]
+    pub fn with_max_delay_ms(mut self, max_delay_ms: u64) -> Self {
+        self.max_delay_ms = max_delay_ms;
+        self
+    }
+
+    /// Set the HTTP status codes that should trigger a retry.
+    #[inline]
+    pub fn with_retry_on_status(mut self, status_codes: Vec<u16>) -> Self {
+        self.retry_on_status = status_codes;
+        self
+    }
+
+    /// Set whether to retry on network errors.
+    #[inline]
+    pub fn with_retry_on_network_error(mut self, retry: bool) -> Self {
+        self.retry_on_network_error = retry;
+        self
+    }
+
+    /// Calculate the delay for a given retry attempt using exponential backoff.
+    pub fn delay_for_attempt(&self, attempt: u32) -> u64 {
+        let delay = self.initial_delay_ms.saturating_mul(1u64 << attempt.min(31));
+        delay.min(self.max_delay_ms)
+    }
+
+    /// Check if a given status code should trigger a retry.
+    pub fn should_retry_status(&self, status: u16) -> bool {
+        self.retry_on_status.contains(&status)
+    }
+}
+
+/// Status of a retry operation, passed to the retry callback before waiting.
+///
+/// The callback is invoked when a request fails and will be retried.
+/// Return `ControlFlow::Break(())` to cancel the retry and abort the request.
+#[derive(Debug, Clone, Default)]
+pub struct RetryStatus {
+    /// Current attempt number (0 = first attempt failed, 1 = first retry failed, etc.)
+    pub attempt: u32,
+
+    /// Maximum number of retries configured.
+    pub max_retries: u32,
+
+    /// Milliseconds until the next retry attempt.
+    pub delay_ms: u64,
+
+    /// Error message that triggered the retry.
+    pub error: String,
+
+    /// HTTP status code if the retry was due to a status code (None if network error).
+    pub status_code: Option<u16>,
+
+    /// Total milliseconds elapsed since the first request attempt started.
+    pub elapsed_ms: u64,
+}

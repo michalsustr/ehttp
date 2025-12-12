@@ -11,6 +11,40 @@
 //! // handle.cancel();
 //! ```
 //!
+//! ## Retry Support
+//!
+//! You can configure automatic retries with exponential backoff:
+//!
+//! ```
+//! use ehttp::{Request, RetryConfig};
+//!
+//! let request = Request::get("https://www.example.com")
+//!     .with_retry(RetryConfig::default());
+//!
+//! ehttp::fetch(request, |result| {
+//!     println!("Result: {:?}", result);
+//! });
+//! ```
+//!
+//! For retry status updates, use [`fetch_with_status`]:
+//!
+//! ```ignore
+//! use ehttp::{Request, RetryConfig, RetryStatus};
+//! use std::ops::ControlFlow;
+//!
+//! let request = Request::get("https://example.com")
+//!     .with_retry(RetryConfig::default());
+//!
+//! ehttp::fetch_with_status(
+//!     request,
+//!     |result| { /* handle result */ },
+//!     |status: RetryStatus| {
+//!         println!("Retrying in {}ms: {}", status.delay_ms, status.error);
+//!         ControlFlow::Continue(()) // or Break(()) to cancel
+//!     },
+//! );
+//! ```
+//!
 //! The given callback is called when the request is completed (unless cancelled).
 //! You can communicate the results back to the main thread using something like:
 //!
@@ -28,6 +62,9 @@
 ///
 /// Returns a [`RequestHandle`] that can be used to cancel the request.
 /// If cancelled, the callback will not be invoked.
+///
+/// If retry is configured in the request via [`Request::with_retry`],
+/// failed requests will be automatically retried according to the [`RetryConfig`].
 ///
 /// `Ok` is returned if we get a response, even if it's a 404.
 ///
@@ -54,6 +91,52 @@ pub fn fetch(
     return web::fetch(request, Box::new(on_done));
 }
 
+/// Performs an HTTP request with retry status callbacks.
+///
+/// This is similar to [`fetch`] but allows you to receive status updates
+/// during retry operations via the `on_retry` callback.
+///
+/// Returns a [`RequestHandle`] that can be used to cancel the request.
+/// If cancelled, neither callback will be invoked.
+///
+/// The `on_retry` callback is called when a request fails and will be retried.
+/// Return `ControlFlow::Break(())` from the callback to cancel the request.
+///
+/// # Example
+/// ```ignore
+/// use ehttp::{Request, RetryConfig, RetryStatus};
+/// use std::ops::ControlFlow;
+///
+/// let request = Request::get("https://example.com")
+///     .with_retry(RetryConfig::default());
+///
+/// ehttp::fetch_with_status(
+///     request,
+///     |result| {
+///         println!("Done: {:?}", result);
+///     },
+///     |status: RetryStatus| {
+///         println!("Retry {} of {} in {}ms: {}",
+///             status.attempt + 1,
+///             status.max_retries,
+///             status.delay_ms,
+///             status.error);
+///         ControlFlow::Continue(())
+///     },
+/// );
+/// ```
+pub fn fetch_with_status(
+    request: Request,
+    on_done: impl 'static + Send + FnOnce(Result<Response>),
+    on_retry: impl 'static + Send + FnMut(RetryStatus) -> std::ops::ControlFlow<()>,
+) -> RequestHandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    return native::fetch_with_status(request, on_done, on_retry);
+
+    #[cfg(target_arch = "wasm32")]
+    return web::fetch_with_status(request, on_done, on_retry);
+}
+
 /// Performs an `async` HTTP request.
 ///
 /// Available on following platforms:
@@ -62,6 +145,9 @@ pub fn fetch(
 ///
 /// Returns a [`RequestHandle`] that can be used to cancel the request,
 /// along with a future that resolves to the response.
+///
+/// If retry is configured in the request via [`Request::with_retry`],
+/// failed requests will be automatically retried according to the [`RetryConfig`].
 ///
 /// `Ok` is returned if we get a response, even if it's a 404.
 ///
@@ -92,7 +178,10 @@ pub fn fetch_async(
 }
 
 mod types;
-pub use types::{Error, Headers, PartialResponse, Request, RequestHandle, Response, Result};
+pub use types::{
+    Error, Headers, PartialResponse, Request, RequestHandle, Response, Result, RetryConfig,
+    RetryStatus,
+};
 
 #[cfg(target_arch = "wasm32")]
 pub use types::Mode;
@@ -100,7 +189,10 @@ pub use types::Mode;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::fetch_blocking;
+pub use native::{fetch_blocking, fetch_blocking_with_status};
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-async"))]
+pub use native::fetch_async_with_status;
 
 #[cfg(target_arch = "wasm32")]
 mod web;

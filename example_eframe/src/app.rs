@@ -15,6 +15,7 @@ enum Method {
 enum Download {
     None,
     InProgress,
+    Retrying(ehttp::RetryStatus),
     StreamingInProgress {
         response: ehttp::PartialResponse,
         body: Vec<u8>,
@@ -28,6 +29,10 @@ pub struct DemoApp {
     method: Method,
     request_body: String,
     streaming: bool,
+    /// Enable retry functionality
+    retry_enabled: bool,
+    /// Maximum number of retries
+    max_retries: u32,
     download: Arc<Mutex<Download>>,
     /// Handle to the current in-flight request, if any.
     request_handle: Option<ehttp::RequestHandle>,
@@ -40,6 +45,8 @@ impl Default for DemoApp {
             method: Method::Get,
             request_body: r#"["posting some json"]"#.to_owned(),
             streaming: true,
+            retry_enabled: false,
+            max_retries: 3,
             download: Arc::new(Mutex::new(Download::None)),
             request_handle: None,
         }
@@ -52,28 +59,80 @@ impl eframe::App for DemoApp {
             let trigger_fetch = self.ui_url(ui);
 
             if trigger_fetch {
-                let request = match self.method {
+                let mut request = match self.method {
                     Method::Get => ehttp::Request::get(&self.url),
                     Method::Head => ehttp::Request::head(&self.url),
                     Method::Post => {
                         ehttp::Request::post(&self.url, self.request_body.as_bytes().to_vec())
                     }
                 };
+
+                // Apply retry configuration if enabled
+                if self.retry_enabled {
+                    request = request.with_retry(
+                        ehttp::RetryConfig::new(self.max_retries)
+                            .with_initial_delay_ms(1000)
+                            .with_max_delay_ms(10_000),
+                    );
+                }
+
                 let download_store = self.download.clone();
                 *download_store.lock().unwrap() = Download::InProgress;
                 let egui_ctx = egui_ctx.clone();
 
                 let handle = if self.streaming {
-                    // The more complicated streaming API:
-                    ehttp::streaming::fetch(request, move |part| {
-                        egui_ctx.request_repaint(); // Wake up UI thread
-                        on_fetch_part(part, &mut download_store.lock().unwrap())
-                    })
+                    if self.retry_enabled {
+                        // Streaming with retry status
+                        let download_store_retry = download_store.clone();
+                        let egui_ctx_retry = egui_ctx.clone();
+                        ehttp::streaming::fetch_with_status(
+                            request,
+                            move |part| {
+                                egui_ctx.request_repaint();
+                                on_fetch_part(part, &mut download_store.lock().unwrap())
+                            },
+                            move |status| {
+                                let mut download = download_store_retry.lock().unwrap();
+                                // Don't overwrite Cancelled state (race condition protection)
+                                if !matches!(*download, Download::Cancelled) {
+                                    *download = Download::Retrying(status);
+                                }
+                                egui_ctx_retry.request_repaint();
+                                std::ops::ControlFlow::Continue(())
+                            },
+                        )
+                    } else {
+                        // Streaming without retry status
+                        ehttp::streaming::fetch(request, move |part| {
+                            egui_ctx.request_repaint();
+                            on_fetch_part(part, &mut download_store.lock().unwrap())
+                        })
+                    }
+                } else if self.retry_enabled {
+                    // Non-streaming with retry status
+                    let download_store_retry = download_store.clone();
+                    let egui_ctx_retry = egui_ctx.clone();
+                    ehttp::fetch_with_status(
+                        request,
+                        move |response| {
+                            *download_store.lock().unwrap() = Download::Done(response);
+                            egui_ctx.request_repaint();
+                        },
+                        move |status| {
+                            let mut download = download_store_retry.lock().unwrap();
+                            // Don't overwrite Cancelled state (race condition protection)
+                            if !matches!(*download, Download::Cancelled) {
+                                *download = Download::Retrying(status);
+                            }
+                            egui_ctx_retry.request_repaint();
+                            std::ops::ControlFlow::Continue(())
+                        },
+                    )
                 } else {
-                    // The simple non-streaming API:
+                    // Simple non-streaming API without retry status
                     ehttp::fetch(request, move |response| {
                         *download_store.lock().unwrap() = Download::Done(response);
-                        egui_ctx.request_repaint(); // Wake up UI thread
+                        egui_ctx.request_repaint();
                     })
                 };
                 self.request_handle = Some(handle);
@@ -84,7 +143,7 @@ impl eframe::App for DemoApp {
             // Show cancel button when request is in progress
             let is_in_progress = matches!(
                 *self.download.lock().unwrap(),
-                Download::InProgress | Download::StreamingInProgress { .. }
+                Download::InProgress | Download::Retrying(_) | Download::StreamingInProgress { .. }
             );
             if is_in_progress {
                 if ui.button("⏹ Cancel").clicked() {
@@ -100,6 +159,9 @@ impl eframe::App for DemoApp {
                 Download::None => {}
                 Download::InProgress => {
                     ui.label("Wait for it…");
+                }
+                Download::Retrying(status) => {
+                    retry_status_ui(ui, status);
                 }
                 Download::StreamingInProgress { body, .. } => {
                     let num_bytes = body.len();
@@ -205,6 +267,18 @@ impl DemoApp {
                     "The ehttp::streaming API allows you to process the data piece by piece as it is received.\n\
                     You might need to disable caching, throttle your download speed, and/or download a large file to see the data being streamed in.");
                 ui.end_row();
+
+                // Retry settings
+                ui.checkbox(&mut self.retry_enabled, "Enable retries").on_hover_text(
+                    "Automatically retry failed requests with exponential backoff.\n\
+                    Retries on network errors and server errors (429, 500, 502, 503, 504).");
+                ui.end_row();
+
+                if self.retry_enabled {
+                    ui.label("Max retries:");
+                    ui.add(egui::Slider::new(&mut self.max_retries, 0..=5));
+                    ui.end_row();
+                }
             });
 
         trigger_fetch |= ui.button("fetch ▶").clicked();
@@ -215,7 +289,7 @@ impl DemoApp {
     fn ui_examples(&mut self, ui: &mut egui::Ui) -> bool {
         let mut trigger_fetch = false;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Examples:");
 
             let self_url = format!(
@@ -273,6 +347,25 @@ impl DemoApp {
                 self.method = Method::Post;
                 trigger_fetch = true;
             }
+
+            // Test retry with 503 Service Unavailable
+            let retry_test_url = "https://httpbin.org/status/503".to_owned();
+            if ui
+                .selectable_label(
+                    (&self.url, self.method) == (&retry_test_url, Method::Get),
+                    "GET 503 (test retry)",
+                )
+                .on_hover_text(
+                    "Returns 503 Service Unavailable - enable retries to see retry behavior.\n\
+                    Click Cancel during the retry wait to test cancellation.",
+                )
+                .clicked()
+            {
+                self.url = retry_test_url;
+                self.method = Method::Get;
+                self.retry_enabled = true;
+                trigger_fetch = true;
+            }
         });
 
         trigger_fetch
@@ -281,6 +374,29 @@ impl DemoApp {
 
 /// Maximum response size to display as text (1 MB)
 const MAX_DISPLAY_SIZE: usize = 1_000_000;
+
+fn retry_status_ui(ui: &mut egui::Ui, status: &ehttp::RetryStatus) {
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!(
+                "Retrying ({} of {}) in {:.1}s...",
+                status.attempt + 1,
+                status.max_retries,
+                status.delay_ms as f32 / 1000.0
+            ));
+        });
+        ui.small("Press Cancel to abort the retry");
+
+        if !status.error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(255, 150, 100), &status.error);
+        }
+
+        if let Some(code) = status.status_code {
+            ui.small(format!("Status code: {}", code));
+        }
+    });
+}
 
 fn response_ui(ui: &mut egui::Ui, response: &ehttp::Response) {
     ui.monospace(format!("url:          {}", response.url));

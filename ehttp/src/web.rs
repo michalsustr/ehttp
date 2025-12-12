@@ -1,8 +1,10 @@
+use std::ops::ControlFlow;
+
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::types::PartialResponse;
-use crate::{Request, RequestHandle, Response};
+use crate::{Request, RequestHandle, Response, RetryStatus};
 
 /// Binds the JavaScript `fetch` method for use in both Node.js (>= v18.0) and browser environments.
 #[wasm_bindgen]
@@ -11,34 +13,45 @@ extern "C" {
     fn fetch_with_request(input: &web_sys::Request) -> js_sys::Promise;
 }
 
-/// Only available when compiling for web.
-///
-/// NOTE: `Ok(…)` is returned on network error.
-///
-/// `Err` can happen for a number of reasons:
-/// * No internet connection
-/// * Connection timed out
-/// * DNS resolution failed
-/// * Firewall or proxy blocked the request
-/// * Server is not reachable
-/// * The URL is invalid
-/// * Server's SSL cert is invalid
-/// * CORS errors
-/// * The initial GET which returned HTML contained CSP headers to block access to the resource
-/// * A browser extension blocked the request (e.g. ad blocker)
-/// * …
-pub fn fetch_async(
-    request: &Request,
-) -> (
-    RequestHandle,
-    impl std::future::Future<Output = crate::Result<Response>>,
-) {
-    let handle = RequestHandle::default();
-    let signal = handle.controller.signal();
+/// Sleep for a given number of milliseconds using JavaScript setTimeout.
+/// Returns true if sleep completed, false if cancelled.
+pub(crate) async fn interruptible_sleep_ms(ms: u64, signal: &web_sys::AbortSignal) -> bool {
+    const CHECK_INTERVAL: u64 = 100; // Check cancellation every 100ms
 
-    let future = fetch_jsvalue_with_signal(request.clone(), Some(signal));
+    let mut remaining = ms;
+    while remaining > 0 {
+        // Check cancellation
+        if signal.aborted() {
+            return false;
+        }
 
-    (handle, async move { future.await.map_err(string_from_fetch_error) })
+        let sleep_time = remaining.min(CHECK_INTERVAL);
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let window = web_sys::window();
+            if let Some(window) = window {
+                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    &resolve,
+                    sleep_time as i32,
+                );
+            } else {
+                // Fallback for non-window environments (e.g., Web Workers)
+                let _ = resolve.call0(&JsValue::undefined());
+            }
+        });
+        let _ = JsFuture::from(promise).await;
+        remaining = remaining.saturating_sub(sleep_time);
+    }
+    true
+}
+
+/// Result of a single fetch attempt, used internally for retry logic.
+enum FetchAttemptResult {
+    /// Request succeeded (may still be a non-2xx status)
+    Success(Response),
+    /// Network error occurred
+    NetworkError(String),
+    /// Request was cancelled
+    Cancelled,
 }
 
 /// This should only be used to handle opaque exceptions thrown by the `fetch` call.
@@ -168,6 +181,102 @@ async fn fetch_jsvalue_with_signal(
     })
 }
 
+/// Perform a single fetch attempt without retry logic.
+async fn fetch_single(
+    request: &Request,
+    signal: Option<web_sys::AbortSignal>,
+    signal_check: &web_sys::AbortSignal,
+) -> FetchAttemptResult {
+    match fetch_jsvalue_with_signal(request.clone(), signal).await {
+        Ok(response) => FetchAttemptResult::Success(response),
+        Err(e) => {
+            if is_cancelled(&e, signal_check) {
+                FetchAttemptResult::Cancelled
+            } else {
+                FetchAttemptResult::NetworkError(string_from_fetch_error(e))
+            }
+        }
+    }
+}
+
+/// Internal implementation of fetch with retry support and optional status callback.
+async fn fetch_with_retry_internal(
+    request: Request,
+    signal: web_sys::AbortSignal,
+    mut on_retry: Option<Box<dyn FnMut(RetryStatus) -> ControlFlow<()>>>,
+) -> Result<Response, FetchAttemptResult> {
+    let start_time = js_sys::Date::now();
+
+    let retry_config = request.retry.as_ref();
+    let max_retries = retry_config.map(|c| c.max_retries).unwrap_or(0);
+
+    let mut attempt = 0u32;
+
+    loop {
+        if signal.aborted() {
+            return Err(FetchAttemptResult::Cancelled);
+        }
+
+        // Determine if we should retry based on the result
+        let (should_retry, error_msg, status_code, result_or_error) =
+            match fetch_single(&request, Some(signal.clone()), &signal).await {
+                FetchAttemptResult::Success(response) => {
+                    let retry = retry_config
+                        .map(|c| attempt < max_retries && c.should_retry_status(response.status))
+                        .unwrap_or(false);
+                    let error = format!("HTTP {} {}", response.status, response.status_text);
+                    let status = Some(response.status);
+                    (retry, error, status, Ok(response))
+                }
+                FetchAttemptResult::NetworkError(err) => {
+                    let retry = retry_config
+                        .map(|c| attempt < max_retries && c.retry_on_network_error)
+                        .unwrap_or(false);
+                    (retry, err.clone(), None, Err(err))
+                }
+                FetchAttemptResult::Cancelled => {
+                    return Err(FetchAttemptResult::Cancelled);
+                }
+            };
+
+        if should_retry {
+            // Re-check cancellation before calling callback to avoid race conditions
+            if signal.aborted() {
+                return Err(FetchAttemptResult::Cancelled);
+            }
+
+            let config = retry_config.unwrap(); // Safe: should_retry implies config exists
+            let delay_ms = config.delay_for_attempt(attempt);
+
+            if let Some(ref mut callback) = on_retry {
+                if callback(RetryStatus {
+                    attempt,
+                    max_retries,
+                    delay_ms,
+                    error: error_msg,
+                    status_code,
+                    elapsed_ms: (js_sys::Date::now() - start_time) as u64,
+                })
+                .is_break()
+                {
+                    return Err(FetchAttemptResult::Cancelled);
+                }
+            }
+
+            if !interruptible_sleep_ms(delay_ms, &signal).await {
+                return Err(FetchAttemptResult::Cancelled);
+            }
+            attempt += 1;
+            continue;
+        }
+
+        return match result_or_error {
+            Ok(response) => Ok(response),
+            Err(err) => Err(FetchAttemptResult::NetworkError(err)),
+        };
+    }
+}
+
 /// Spawn an async task.
 ///
 /// A wrapper around `wasm_bindgen_futures::spawn_local`.
@@ -187,19 +296,104 @@ pub(crate) fn fetch(
 ) -> RequestHandle {
     let handle = RequestHandle::default();
     let signal = handle.controller.signal();
-    let signal_check = signal.clone();
 
     spawn_future(async move {
-        match fetch_jsvalue_with_signal(request, Some(signal)).await {
+        match fetch_with_retry_internal(request, signal, None).await {
             Ok(response) => on_done(Ok(response)),
-            Err(e) => {
-                // Don't call callback if the request was cancelled by us
-                if !is_cancelled(&e, &signal_check) {
-                    on_done(Err(string_from_fetch_error(e)));
-                }
+            Err(FetchAttemptResult::NetworkError(err)) => on_done(Err(err)),
+            Err(FetchAttemptResult::Cancelled) => {
+                // Don't call callback if cancelled
             }
+            Err(FetchAttemptResult::Success(_)) => unreachable!(),
         }
     });
 
     handle
+}
+
+/// Performs an HTTP request with retry support and status callbacks.
+///
+/// This is similar to [`fetch`](crate::fetch) but allows you to receive status updates
+/// during retry operations via the `on_retry` callback.
+///
+/// The `on_retry` callback is called when a request fails and will be retried.
+/// Return `ControlFlow::Break(())` from the callback to cancel the request.
+///
+/// # Example
+/// ```ignore
+/// use ehttp::{Request, RetryConfig, RetryStatus};
+/// use std::ops::ControlFlow;
+///
+/// let request = Request::get("https://example.com")
+///     .with_retry(RetryConfig::default());
+///
+/// ehttp::fetch_with_status(
+///     request,
+///     move |result| { /* Handle result */ },
+///     move |status| {
+///         println!("Retrying: {}", status.error);
+///         ControlFlow::Continue(())
+///     },
+/// );
+/// ```
+pub fn fetch_with_status(
+    request: Request,
+    on_done: impl 'static + FnOnce(crate::Result<Response>),
+    on_retry: impl 'static + FnMut(RetryStatus) -> ControlFlow<()>,
+) -> RequestHandle {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+
+    spawn_future(async move {
+        match fetch_with_retry_internal(request, signal, Some(Box::new(on_retry))).await {
+            Ok(response) => on_done(Ok(response)),
+            Err(FetchAttemptResult::NetworkError(err)) => on_done(Err(err)),
+            Err(FetchAttemptResult::Cancelled) => {
+                // Don't call callback if cancelled
+            }
+            Err(FetchAttemptResult::Success(_)) => unreachable!(),
+        }
+    });
+
+    handle
+}
+
+/// Performs an async HTTP request with retry support.
+///
+/// Returns a tuple of:
+/// - A [`RequestHandle`] that can be used to cancel the request
+/// - A future that resolves to the response
+///
+/// To receive retry status updates, use [`fetch_with_status`] instead.
+///
+/// # Example
+/// ```ignore
+/// use ehttp::{Request, RetryConfig};
+///
+/// let request = Request::get("https://example.com")
+///     .with_retry(RetryConfig::default());
+///
+/// let (handle, future) = ehttp::fetch_async(request);
+/// let response = future.await;
+/// ```
+pub fn fetch_async(
+    request: &Request,
+) -> (
+    RequestHandle,
+    impl std::future::Future<Output = crate::Result<Response>>,
+) {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+    let request = request.clone();
+
+    let future = async move {
+        match fetch_with_retry_internal(request, signal, None).await {
+            Ok(response) => Ok(response),
+            Err(FetchAttemptResult::NetworkError(err)) => Err(err),
+            Err(FetchAttemptResult::Cancelled) => Err("Request cancelled".to_owned()),
+            Err(FetchAttemptResult::Success(_)) => unreachable!(),
+        }
+    };
+
+    (handle, future)
 }
