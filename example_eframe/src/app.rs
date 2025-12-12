@@ -20,6 +20,7 @@ enum Download {
         body: Vec<u8>,
     },
     Done(ehttp::Result<ehttp::Response>),
+    Cancelled,
 }
 
 pub struct DemoApp {
@@ -28,6 +29,8 @@ pub struct DemoApp {
     request_body: String,
     streaming: bool,
     download: Arc<Mutex<Download>>,
+    /// Handle to the current in-flight request, if any.
+    request_handle: Option<ehttp::RequestHandle>,
 }
 
 impl Default for DemoApp {
@@ -38,6 +41,7 @@ impl Default for DemoApp {
             request_body: r#"["posting some json"]"#.to_owned(),
             streaming: true,
             download: Arc::new(Mutex::new(Download::None)),
+            request_handle: None,
         }
     }
 }
@@ -59,22 +63,37 @@ impl eframe::App for DemoApp {
                 *download_store.lock().unwrap() = Download::InProgress;
                 let egui_ctx = egui_ctx.clone();
 
-                if self.streaming {
+                let handle = if self.streaming {
                     // The more complicated streaming API:
                     ehttp::streaming::fetch(request, move |part| {
                         egui_ctx.request_repaint(); // Wake up UI thread
                         on_fetch_part(part, &mut download_store.lock().unwrap())
-                    });
+                    })
                 } else {
                     // The simple non-streaming API:
                     ehttp::fetch(request, move |response| {
                         *download_store.lock().unwrap() = Download::Done(response);
                         egui_ctx.request_repaint(); // Wake up UI thread
-                    });
-                }
+                    })
+                };
+                self.request_handle = Some(handle);
             }
 
             ui.separator();
+
+            // Show cancel button when request is in progress
+            let is_in_progress = matches!(
+                *self.download.lock().unwrap(),
+                Download::InProgress | Download::StreamingInProgress { .. }
+            );
+            if is_in_progress {
+                if ui.button("⏹ Cancel").clicked() {
+                    if let Some(handle) = self.request_handle.take() {
+                        handle.cancel();
+                        *self.download.lock().unwrap() = Download::Cancelled;
+                    }
+                }
+            }
 
             let download: &Download = &self.download.lock().unwrap();
             match download {
@@ -98,6 +117,9 @@ impl eframe::App for DemoApp {
                         response_ui(ui, response);
                     }
                 },
+                Download::Cancelled => {
+                    ui.label("🚫 Request cancelled");
+                }
             }
         });
     }
@@ -225,6 +247,20 @@ impl DemoApp {
                 trigger_fetch = true;
             }
 
+            let large_file = "https://speed.cloudflare.com/__down?bytes=100000000".to_owned();
+            if ui
+                .selectable_label(
+                    (&self.url, self.method) == (&large_file, Method::Get),
+                    "GET 100MB (test cancel)",
+                )
+                .on_hover_text("Large file from Cloudflare to test cancellation (CORS-enabled)")
+                .clicked()
+            {
+                self.url = large_file;
+                self.method = Method::Get;
+                trigger_fetch = true;
+            }
+
             let pastebin_url = "https://httpbin.org/post".to_owned();
             if ui
                 .selectable_label(
@@ -243,6 +279,9 @@ impl DemoApp {
     }
 }
 
+/// Maximum response size to display as text (1 MB)
+const MAX_DISPLAY_SIZE: usize = 1_000_000;
+
 fn response_ui(ui: &mut egui::Ui, response: &ehttp::Response) {
     ui.monospace(format!("url:          {}", response.url));
     ui.monospace(format!(
@@ -253,10 +292,13 @@ fn response_ui(ui: &mut egui::Ui, response: &ehttp::Response) {
         "content-type: {}",
         response.content_type().unwrap_or_default()
     ));
-    ui.monospace(format!(
-        "size:         {:.1} kB",
-        response.bytes.len() as f32 / 1000.0
-    ));
+
+    let size_bytes = response.bytes.len();
+    if size_bytes < 1_000_000 {
+        ui.monospace(format!("size:         {:.1} kB", size_bytes as f32 / 1e3));
+    } else {
+        ui.monospace(format!("size:         {:.1} MB", size_bytes as f32 / 1e6));
+    }
 
     ui.separator();
 
@@ -276,6 +318,15 @@ fn response_ui(ui: &mut egui::Ui, response: &ehttp::Response) {
             });
 
         ui.separator();
+
+        // Don't try to display very large responses as text
+        if size_bytes > MAX_DISPLAY_SIZE {
+            ui.monospace(format!(
+                "[Response too large to display ({:.1} MB)]",
+                size_bytes as f32 / 1e6
+            ));
+            return;
+        }
 
         if let Some(text) = response.text() {
             let tooltip = "Click to copy the response body";

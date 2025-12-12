@@ -3,12 +3,15 @@
 //! Example:
 //! ```
 //! let request = ehttp::Request::get("https://www.example.com");
-//! ehttp::fetch(request, move |result: ehttp::Result<ehttp::Response>| {
+//! let handle = ehttp::fetch(request, move |result: ehttp::Result<ehttp::Response>| {
 //!     println!("Status code: {:?}", result.unwrap().status);
 //! });
+//!
+//! // Optionally cancel the request:
+//! // handle.cancel();
 //! ```
 //!
-//! The given callback is called when the request is completed.
+//! The given callback is called when the request is completed (unless cancelled).
 //! You can communicate the results back to the main thread using something like:
 //!
 //! * Channels (e.g. [`std::sync::mpsc::channel`](https://doc.rust-lang.org/std/sync/mpsc/fn.channel.html)).
@@ -22,6 +25,9 @@
 //!
 
 /// Performs an HTTP request and calls the given callback when done.
+///
+/// Returns a [`RequestHandle`] that can be used to cancel the request.
+/// If cancelled, the callback will not be invoked.
 ///
 /// `Ok` is returned if we get a response, even if it's a 404.
 ///
@@ -37,12 +43,15 @@
 /// * The initial GET which returned HTML contained CSP headers to block access to the resource
 /// * A browser extension blocked the request (e.g. ad blocker)
 /// * …
-pub fn fetch(request: Request, on_done: impl 'static + Send + FnOnce(Result<Response>)) {
+pub fn fetch(
+    request: Request,
+    on_done: impl 'static + Send + FnOnce(Result<Response>),
+) -> RequestHandle {
     #[cfg(not(target_arch = "wasm32"))]
-    native::fetch(request, Box::new(on_done));
+    return native::fetch(request, Box::new(on_done));
 
     #[cfg(target_arch = "wasm32")]
-    web::fetch(request, Box::new(on_done));
+    return web::fetch(request, Box::new(on_done));
 }
 
 /// Performs an `async` HTTP request.
@@ -50,6 +59,9 @@ pub fn fetch(request: Request, on_done: impl 'static + Send + FnOnce(Result<Resp
 /// Available on following platforms:
 /// - web
 /// - native behind the `native-async` feature.
+///
+/// Returns a [`RequestHandle`] that can be used to cancel the request,
+/// along with a future that resolves to the response.
 ///
 /// `Ok` is returned if we get a response, even if it's a 404.
 ///
@@ -66,16 +78,21 @@ pub fn fetch(request: Request, on_done: impl 'static + Send + FnOnce(Result<Resp
 /// * A browser extension blocked the request (e.g. ad blocker)
 /// * …
 #[cfg(any(target_arch = "wasm32", feature = "native-async"))]
-pub async fn fetch_async(request: Request) -> Result<Response> {
+pub fn fetch_async(
+    request: Request,
+) -> (
+    RequestHandle,
+    impl std::future::Future<Output = Result<Response>>,
+) {
     #[cfg(not(target_arch = "wasm32"))]
-    return native::fetch_async(request).await;
+    return native::fetch_async(request);
 
     #[cfg(target_arch = "wasm32")]
-    return web::fetch_async(&request).await;
+    return web::fetch_async(&request);
 }
 
 mod types;
-pub use types::{Error, Headers, PartialResponse, Request, Response, Result};
+pub use types::{Error, Headers, PartialResponse, Request, RequestHandle, Response, Result};
 
 #[cfg(target_arch = "wasm32")]
 pub use types::Mode;

@@ -4,8 +4,10 @@ use futures_util::Stream;
 use futures_util::StreamExt;
 use wasm_bindgen::prelude::*;
 
-use crate::web::{fetch_base, get_response_base, spawn_future, string_from_fetch_error};
-use crate::Request;
+use crate::web::{
+    fetch_base_with_signal, get_response_base, is_cancelled, spawn_future, string_from_fetch_error,
+};
+use crate::{Request, RequestHandle};
 
 use super::types::Part;
 
@@ -13,23 +15,38 @@ use super::types::Part;
 ///
 /// NOTE: `Ok(…)` is returned on network error.
 /// `Err` is only for failure to use the fetch API.
+///
+/// Returns a [`RequestHandle`] that can be used to cancel the request,
+/// along with a stream of response parts.
 #[cfg(feature = "streaming")]
-pub async fn fetch_async_streaming(
+pub fn fetch_async_streaming(
     request: &Request,
-) -> crate::Result<impl Stream<Item = crate::Result<Part>>> {
-    let stream = fetch_jsvalue_stream(request)
-        .await
-        .map_err(string_from_fetch_error)?;
-    Ok(stream.map(|result| result.map_err(string_from_fetch_error)))
+) -> (
+    RequestHandle,
+    impl std::future::Future<Output = crate::Result<impl Stream<Item = crate::Result<Part>>>>,
+) {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+    let request = request.clone();
+
+    let future = async move {
+        let stream = fetch_jsvalue_stream_with_signal(request, Some(signal))
+            .await
+            .map_err(string_from_fetch_error)?;
+        Ok(stream.map(|result| result.map_err(string_from_fetch_error)))
+    };
+
+    (handle, future)
 }
 
 #[cfg(feature = "streaming")]
-async fn fetch_jsvalue_stream(
-    request: &Request,
+async fn fetch_jsvalue_stream_with_signal(
+    request: Request,
+    signal: Option<web_sys::AbortSignal>,
 ) -> Result<impl Stream<Item = Result<Part, JsValue>>, JsValue> {
     use js_sys::Uint8Array;
 
-    let response = fetch_base(request).await?;
+    let response = fetch_base_with_signal(&request, signal).await?;
     let body = wasm_streams::ReadableStream::from_raw(
         response.body().ok_or("response has no body")?.dyn_into()?,
     );
@@ -49,12 +66,19 @@ async fn fetch_jsvalue_stream(
 pub(crate) fn fetch_streaming(
     request: Request,
     on_data: Box<dyn Fn(crate::Result<Part>) -> ControlFlow<()> + Send>,
-) {
+) -> RequestHandle {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+    let signal_check = signal.clone();
+
     spawn_future(async move {
-        let mut stream = match fetch_jsvalue_stream(&request).await {
+        let mut stream = match fetch_jsvalue_stream_with_signal(request, Some(signal)).await {
             Ok(stream) => stream,
             Err(e) => {
-                on_data(Err(string_from_fetch_error(e)));
+                // Don't call callback if the request was cancelled by us
+                if !is_cancelled(&e, &signal_check) {
+                    let _ = on_data(Err(string_from_fetch_error(e)));
+                }
                 return;
             }
         };
@@ -67,12 +91,17 @@ pub(crate) fn fetch_streaming(
                     }
                 }
                 Err(e) => {
-                    on_data(Err(string_from_fetch_error(e)));
+                    // Don't call callback if the request was cancelled by us
+                    if !is_cancelled(&e, &signal_check) {
+                        let _ = on_data(Err(string_from_fetch_error(e)));
+                    }
                     return;
                 }
             }
         }
 
-        on_data(Ok(Part::Chunk(vec![])));
-    })
+        let _ = on_data(Ok(Part::Chunk(vec![])));
+    });
+
+    handle
 }

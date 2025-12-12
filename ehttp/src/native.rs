@@ -1,4 +1,6 @@
-use crate::{Request, Response};
+use std::sync::atomic::Ordering;
+
+use crate::{Request, RequestHandle, Response};
 
 #[cfg(feature = "native-async")]
 use async_channel::{Receiver, Sender};
@@ -81,23 +83,49 @@ pub fn fetch_blocking(request: &Request) -> crate::Result<Response> {
 
 // ----------------------------------------------------------------------------
 
-pub(crate) fn fetch(request: Request, on_done: Box<dyn FnOnce(crate::Result<Response>) + Send>) {
+pub(crate) fn fetch(
+    request: Request,
+    on_done: Box<dyn FnOnce(crate::Result<Response>) + Send>,
+) -> RequestHandle {
+    let handle = RequestHandle::default();
+    let cancelled = handle.cancelled.clone();
+
     std::thread::Builder::new()
         .name("ehttp".to_owned())
-        .spawn(move || on_done(fetch_blocking(&request)))
+        .spawn(move || {
+            let result = fetch_blocking(&request);
+            // Only invoke callback if not cancelled
+            if !cancelled.load(Ordering::SeqCst) {
+                on_done(result);
+            }
+        })
         .expect("Failed to spawn ehttp thread");
+
+    handle
 }
 
 #[cfg(feature = "native-async")]
-pub(crate) async fn fetch_async(request: Request) -> crate::Result<Response> {
+pub(crate) fn fetch_async(
+    request: Request,
+) -> (
+    RequestHandle,
+    impl std::future::Future<Output = crate::Result<Response>>,
+) {
     let (tx, rx): (
         Sender<crate::Result<Response>>,
         Receiver<crate::Result<Response>>,
     ) = async_channel::bounded(1);
 
-    fetch(
+    let handle = fetch(
         request,
         Box::new(move |received| tx.send_blocking(received).unwrap()),
     );
-    rx.recv().await.map_err(|err| err.to_string())?
+
+    let future = async move {
+        rx.recv()
+            .await
+            .map_err(|err| err.to_string())?
+    };
+
+    (handle, future)
 }

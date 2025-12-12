@@ -67,6 +67,7 @@ futures-util = { version = "0.3", optional = true }
 wasm-streams = { version = "0.4", optional = true }
 
 web-sys = { version = "0.3.52", features = [
+  "AbortController",
   "AbortSignal",
   "console",
   "Headers",

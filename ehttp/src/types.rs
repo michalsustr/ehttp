@@ -1,5 +1,79 @@
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
+// ----------------------------------------------------------------------------
+
+/// A handle to an in-flight HTTP request that can be used to cancel it.
+///
+/// On web, calling [`cancel`](Self::cancel) will abort the underlying fetch request.
+/// On native, cancellation is "soft" - the callback will not be invoked,
+/// but the underlying request may complete in the background.
+///
+/// This handle is cheap to clone and is thread-safe.
+#[derive(Clone)]
+pub struct RequestHandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cancelled: Arc<AtomicBool>,
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) controller: web_sys::AbortController,
+}
+
+impl RequestHandle {
+    /// Cancel the in-flight request.
+    ///
+    /// On web, this aborts the underlying fetch request immediately.
+    /// On native, this prevents the callback from being invoked, but the
+    /// underlying network request may complete in the background.
+    pub fn cancel(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.controller.abort();
+        }
+    }
+
+    /// Check if the request has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.controller.signal().aborted()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for RequestHandle {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for RequestHandle {
+    fn default() -> Self {
+        Self {
+            controller: web_sys::AbortController::new()
+                .expect("Failed to create AbortController"),
+        }
+    }
+}
+
 #[cfg(feature = "json")]
 use serde::Serialize;
 

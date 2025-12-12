@@ -2,7 +2,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::types::PartialResponse;
-use crate::{Request, Response};
+use crate::{Request, RequestHandle, Response};
 
 /// Binds the JavaScript `fetch` method for use in both Node.js (>= v18.0) and browser environments.
 #[wasm_bindgen]
@@ -27,10 +27,18 @@ extern "C" {
 /// * The initial GET which returned HTML contained CSP headers to block access to the resource
 /// * A browser extension blocked the request (e.g. ad blocker)
 /// * …
-pub async fn fetch_async(request: &Request) -> crate::Result<Response> {
-    fetch_jsvalue(request)
-        .await
-        .map_err(string_from_fetch_error)
+pub fn fetch_async(
+    request: &Request,
+) -> (
+    RequestHandle,
+    impl std::future::Future<Output = crate::Result<Response>>,
+) {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+
+    let future = fetch_jsvalue_with_signal(request.clone(), Some(signal));
+
+    (handle, async move { future.await.map_err(string_from_fetch_error) })
 }
 
 /// This should only be used to handle opaque exceptions thrown by the `fetch` call.
@@ -47,10 +55,34 @@ pub(crate) fn string_from_fetch_error(value: JsValue) -> String {
     })
 }
 
+/// Check if the error is an AbortError AND the signal was actually aborted by us.
+pub(crate) fn is_cancelled(value: &JsValue, signal: &web_sys::AbortSignal) -> bool {
+    // Only treat as cancelled if:
+    // 1. The error is an AbortError
+    // 2. The signal was actually aborted (we called cancel())
+    let is_abort_error = value
+        .dyn_ref::<js_sys::Error>()
+        .map_or(false, |err| err.name() == "AbortError");
+
+    is_abort_error && signal.aborted()
+}
+
+#[allow(dead_code)]
 pub(crate) async fn fetch_base(request: &Request) -> Result<web_sys::Response, JsValue> {
+    fetch_base_with_signal(request, None).await
+}
+
+pub(crate) async fn fetch_base_with_signal(
+    request: &Request,
+    signal: Option<web_sys::AbortSignal>,
+) -> Result<web_sys::Response, JsValue> {
     let mut opts = web_sys::RequestInit::new();
     opts.method(&request.method);
     opts.mode(request.mode.into());
+
+    if let Some(signal) = signal {
+        opts.signal(Some(&signal));
+    }
 
     if !request.body.is_empty() {
         let body_bytes: &[u8] = &request.body;
@@ -107,8 +139,18 @@ pub(crate) fn get_response_base(response: &web_sys::Response) -> Result<PartialR
 
 /// NOTE: `Ok(…)` is returned on network error.
 /// `Err` is only for failure to use the fetch API.
+#[allow(dead_code)]
 async fn fetch_jsvalue(request: &Request) -> Result<Response, JsValue> {
-    let response = fetch_base(request).await?;
+    fetch_jsvalue_with_signal(request.clone(), None).await
+}
+
+/// NOTE: `Ok(…)` is returned on network error.
+/// `Err` is only for failure to use the fetch API.
+async fn fetch_jsvalue_with_signal(
+    request: Request,
+    signal: Option<web_sys::AbortSignal>,
+) -> Result<Response, JsValue> {
+    let response = fetch_base_with_signal(&request, signal).await?;
 
     let array_buffer = JsFuture::from(response.array_buffer()?).await?;
     let uint8_array = js_sys::Uint8Array::new(&array_buffer);
@@ -139,9 +181,25 @@ where
 
 // ----------------------------------------------------------------------------
 
-pub(crate) fn fetch(request: Request, on_done: Box<dyn FnOnce(crate::Result<Response>) + Send>) {
+pub(crate) fn fetch(
+    request: Request,
+    on_done: Box<dyn FnOnce(crate::Result<Response>) + Send>,
+) -> RequestHandle {
+    let handle = RequestHandle::default();
+    let signal = handle.controller.signal();
+    let signal_check = signal.clone();
+
     spawn_future(async move {
-        let result = fetch_async(&request).await;
-        on_done(result)
+        match fetch_jsvalue_with_signal(request, Some(signal)).await {
+            Ok(response) => on_done(Ok(response)),
+            Err(e) => {
+                // Don't call callback if the request was cancelled by us
+                if !is_cancelled(&e, &signal_check) {
+                    on_done(Err(string_from_fetch_error(e)));
+                }
+            }
+        }
     });
+
+    handle
 }

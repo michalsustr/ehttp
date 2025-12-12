@@ -46,21 +46,24 @@
 
 use std::ops::ControlFlow;
 
-use crate::Request;
+use crate::{Request, RequestHandle};
 
 /// Performs a HTTP requests and calls the given callback once for the initial response,
 /// and then once for each chunk in the response body.
 ///
-/// You can abort the fetch by returning [`ControlFlow::Break`] from the callback.
+/// You can abort the fetch by returning [`ControlFlow::Break`] from the callback,
+/// or by calling [`RequestHandle::cancel`] on the returned handle.
+///
+/// Returns a [`RequestHandle`] that can be used to cancel the request.
 pub fn fetch(
     request: Request,
     on_data: impl 'static + Send + Fn(crate::Result<types::Part>) -> ControlFlow<()>,
-) {
+) -> RequestHandle {
     #[cfg(not(target_arch = "wasm32"))]
-    native::fetch_streaming(request, Box::new(on_data));
+    return native::fetch_streaming(request, Box::new(on_data));
 
     #[cfg(target_arch = "wasm32")]
-    web::fetch_streaming(request, Box::new(on_data));
+    return web::fetch_streaming(request, Box::new(on_data));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
